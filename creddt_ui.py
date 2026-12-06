@@ -67,7 +67,7 @@ def compact_navigation(allowed, logout):
             if active and len(destinations)>1:
                 # Solo se muestran las opciones del área actual.
                 st.session_state['subnav_'+title] = current
-                st.radio('Opciones de '+title, destinations, index=destinations.index(current),
+                st.radio('Opciones de '+title, destinations,
                          key='subnav_'+title, format_func=lambda x:x.split(' ',1)[-1],
                          on_change=lambda k='subnav_'+title:go(st.session_state[k]), label_visibility='collapsed')
 

@@ -170,44 +170,31 @@ def load_estado():
                 p.fecha_ultimo_corte_interes,
                 p.fecha_proximo_interes,
                 p.fecha_cierre_manual,
-                COALESCE(SUM(pg.valor),0) AS total_pagado,
+                COALESCE(pg.total_pagado,0) AS total_pagado,
                 CASE
                     WHEN (
                     es_interes_libre(p.tipo_credito, p.tipo)
                 )
                     THEN COALESCE(p.saldo_capital, p.monto_original) + COALESCE(p.interes_acumulado, 0)
-                    ELSE COALESCE((
-                        SELECT SUM(cu.valor_cuota)
-                        FROM cuotas cu
-                        WHERE cu.prestamo_id = p.id
-                          AND cu.estado <> 'Pagada'
-                    ),0)
+                    ELSE COALESCE(cu.saldo_pendiente,0)
                 END AS saldo,
-                COALESCE(SUM(pg.valor),0) + CASE
+                COALESCE(pg.total_pagado,0) + CASE
                     WHEN (
                     es_interes_libre(p.tipo_credito, p.tipo)
                 )
                     THEN COALESCE(p.saldo_capital, p.monto_original) + COALESCE(p.interes_acumulado, 0)
-                    ELSE COALESCE((
-                        SELECT SUM(cu.valor_cuota)
-                        FROM cuotas cu
-                        WHERE cu.prestamo_id = p.id
-                          AND cu.estado <> 'Pagada'
-                    ),0)
+                    ELSE COALESCE(cu.saldo_pendiente,0)
                 END AS monto_total_credito,
                 c.nombres || ' ' || c.apellidos AS cliente,
                 c.correo
             FROM prestamos p
-            LEFT JOIN pagos pg
-                ON pg.prestamo_id = p.id
+            LEFT JOIN (SELECT prestamo_id, SUM(valor) AS total_pagado
+                       FROM pagos GROUP BY prestamo_id) pg ON pg.prestamo_id = p.id
+            LEFT JOIN (SELECT prestamo_id, SUM(valor_cuota) AS saldo_pendiente
+                       FROM cuotas WHERE estado <> 'Pagada' GROUP BY prestamo_id) cu
+                ON cu.prestamo_id = p.id
             LEFT JOIN clientes c
                 ON c.cedula = p.cliente_cedula
-            GROUP BY
-                p.id, p.estado, p.monto_original, p.valor_cuota, p.cuotas, p.frecuencia, p.tipo, p.tipo_credito,
-                p.cliente_cedula, p.contrato_aceptado, p.contrato_enviado, p.desembolso_notificado, p.contrato_cancelado,
-                p.fecha_envio_contrato, p.fecha_aceptacion, p.fecha_desembolso, p.fecha_cancelacion_contrato,
-                p.motivo_cancelacion_contrato, p.cancelado_por,
-                p.saldo_capital, p.tasa_mensual, p.interes_acumulado, p.fecha_ultimo_corte_interes, p.fecha_proximo_interes, p.fecha_cierre_manual, c.nombres, c.apellidos, c.correo
             ORDER BY p.id DESC
             """),
             conn
@@ -1735,18 +1722,12 @@ def limpiar_cuotas_creditos_no_vigentes():
 limpiar_cuotas_creditos_no_vigentes()
 
 
-_fechas_interes_libre_normalizadas = False
-_fechas_interes_libre_lock = threading.Lock()
-
+@st.cache_resource(show_spinner=False)
 def normalizar_fechas_interes_libre_aceptados():
-    global _fechas_interes_libre_normalizadas
-    if _fechas_interes_libre_normalizadas:
-        return
-    with _fechas_interes_libre_lock:
-        if _fechas_interes_libre_normalizadas:
-            return
-        _normalizar_fechas_interes_libre_aceptados_impl()
-        _fechas_interes_libre_normalizadas = True
+    """Ejecuta la normalización existente una vez por proceso, no por clic."""
+    _normalizar_fechas_interes_libre_aceptados_impl()
+    return True
+
 
 def _normalizar_fechas_interes_libre_aceptados_impl():
     """Normaliza datos base de Interés libre sin crear cuotas."""
@@ -1780,8 +1761,9 @@ def _normalizar_fechas_interes_libre_aceptados_impl():
                   AND COALESCE(contrato_cancelado, 0) = 0
             """))
             conn.commit()
-    except Exception:
-        pass
+    except SQLAlchemyError:
+        logging.exception("No se pudo normalizar la estructura de interés libre")
+        raise
 
 @st.cache_resource(show_spinner=False)
 def asegurar_estructura_control_financiero():
@@ -2132,14 +2114,19 @@ def render_tabla_moderna(df, columna_estado=None, buscar=False, key=None, placeh
         )
         if termino and termino.strip():
             termino_low = termino.strip().lower()
-            mask = df.apply(
-                lambda fila: fila.astype(str).str.lower().str.contains(termino_low, regex=False, na=False).any(),
-                axis=1
-            )
+            mask = pd.Series(False, index=df.index)
+            for column in df.columns:
+                mask |= df[column].astype(str).str.lower().str.contains(termino_low, regex=False, na=False)
             df = df[mask]
 
     if df.empty:
         st.info("No se encontraron resultados." if buscar else "No hay datos para mostrar.")
+        return
+
+    if len(df) > 100:
+        # El grid virtualiza las filas y permite buscar/ordenar sin otro rerun.
+        st.caption(f"{len(df):,} registros · Puedes ordenar, buscar y descargar desde la tabla.")
+        st.dataframe(df, hide_index=True, use_container_width=True, height=440)
         return
 
     if len(df.columns) > 5:
@@ -2147,10 +2134,9 @@ def render_tabla_moderna(df, columna_estado=None, buscar=False, key=None, placeh
 
     encabezados = "".join(f"<th>{html_module.escape(str(col))}</th>" for col in df.columns)
     filas_html = []
-    for _, fila in df.iterrows():
+    for fila in df.itertuples(index=False, name=None):
         celdas = []
-        for col in df.columns:
-            valor = fila[col]
+        for col, valor in zip(df.columns, fila):
             if columna_estado and col == columna_estado:
                 celdas.append(f"<td>{_pill(valor)}</td>")
             else:
@@ -4471,7 +4457,11 @@ if token_aceptar:
 # ==========================
 # CARGAR ESTADO GENERAL
 # ==========================
-estado = load_estado().copy()
+# Solo estas pantallas necesitan la cartera completa. cache_data ya devuelve una copia.
+estado = load_estado() if SECCION_ACTIVA in (
+    "📊 Resumen", "🆕 Nuevo crédito", "📄 Detalle por crédito",
+    "🗂️ Cartera por cliente", "💰 Pagos",
+) else pd.DataFrame()
 if get_config("ENABLE_AUTOMATIC_REMINDERS","true").lower()=="true" and "recordatorios_auto_lanzado" not in st.session_state:
     st.session_state.recordatorios_auto_lanzado = True
     st.session_state.recordatorios_auto = 0
@@ -4491,7 +4481,7 @@ if get_config("ENABLE_AUTOMATIC_REMINDERS","true").lower()=="true" and "recordat
 # ==========================
 # CALCULAR ALERTAS
 # ==========================
-clientes_mora, monto_mora = load_mora()
+clientes_mora, monto_mora = load_mora() if SECCION_ACTIVA == "📊 Resumen" else (0, 0)
 # ==========================
 # FUNCIONES SIMULADOR
 # ==========================
@@ -5667,19 +5657,27 @@ if tab_detalle:
             detalle_cancelados = estado[(estado["estado"] == "Cancelado") | ((~estado["estado"].isin(["Cancelado", "Anulado"])) & (saldo_num <= 0))].copy()
             detalle_anulados = estado[estado["estado"] == "Anulado"].copy()
 
-            det_tab_activos, det_tab_cancelados, det_tab_anulados = st.tabs([
-                "🟢 Créditos activos",
-                "Pagados / cerrados",
-                "🚫 Contratos anulados"
-            ])
+            detalle_grupo = st.radio("Estado del crédito", [
+                "🟢 Créditos activos", "Pagados / cerrados", "🚫 Contratos anulados"
+            ], horizontal=True, key="detalle_grupo")
 
             def render_detalle_creditos(df_detalle: pd.DataFrame, empty_msg: str, es_anulado: bool = False):
                 if df_detalle.empty:
                     st.info(empty_msg)
                     return
 
-                for _, row in df_detalle.iterrows():
-                    with st.expander(f"💳 Préstamo {row['id']} — {row['cliente']}"):
+                labels = dict(zip(df_detalle["id"], df_detalle["cliente"]))
+                credito_seleccionado = st.selectbox(
+                    "Buscar crédito por número o cliente", df_detalle["id"].tolist(),
+                    format_func=lambda value: f"{value} — {labels.get(value, '')}" if value is not None else "Selecciona un crédito",
+                    index=None, placeholder="Escribe el número o nombre del cliente",
+                    key="detalle_credito_" + detalle_grupo,
+                )
+                if credito_seleccionado is None:
+                    st.info("Selecciona un crédito para cargar sus cuotas, pagos y auditoría.")
+                    return
+                for _, row in df_detalle[df_detalle["id"] == credito_seleccionado].iterrows():
+                    with st.expander(f"💳 Préstamo {row['id']} — {row['cliente']}", expanded=True):
                         estado_contrato = "Aceptado" if int(row.get("contrato_aceptado", 0) or 0) == 1 else "Pendiente"
                         if es_anulado:
                             estado_contrato = "Anulado"
@@ -5765,11 +5763,11 @@ if tab_detalle:
                                 })
                                 render_tabla_moderna(auditoria_credito)
 
-            with det_tab_activos:
+            if detalle_grupo == "🟢 Créditos activos":
                 render_detalle_creditos(detalle_activos, "ℹ️ No hay créditos activos con saldo pendiente.")
-            with det_tab_cancelados:
+            elif detalle_grupo == "Pagados / cerrados":
                 render_detalle_creditos(detalle_cancelados, "ℹ️ No hay créditos cerrados o cancelados para mostrar.")
-            with det_tab_anulados:
+            else:
                 render_detalle_creditos(detalle_anulados, "ℹ️ No hay contratos anulados para mostrar.", es_anulado=True)
 # ==========================
 # 🗂️ CARTERA POR CLIENTE
@@ -6181,87 +6179,94 @@ if tab_pagos:
 # ==========================
 # 🧮 SIMULADOR
 # ==========================
+@st.fragment
+def render_simulador():
+    require_role("ADMIN", "ASESOR", "CONSULTA")
+    # El encabezado común identifica este módulo.
+    t1, t2, t3 = st.tabs([
+        "💳 Crédito normal",
+        "⚡ Crédito express",
+        "🧾 Interés libre"
+    ])
+    # --------------------------
+    # 💳 CRÉDITO NORMAL
+    # --------------------------
+    with t1:
+        sim_cols=st.columns(3)
+        with sim_cols[0]:monto_normal=st.number_input('Monto del crédito',min_value=100000,step=100000,value=1000000,key='monto_normal')
+        with sim_cols[1]:cuotas_normal=st.selectbox('Número de cuotas',[12,15],key='cuotas_normal')
+        with sim_cols[2]:freq_normal=st.selectbox('Frecuencia',['Mensual','Quincenal'],key='sim_normal_freq')
+        sim_custom=st.toggle('Usar tasa personalizada',key='sim_normal_custom')
+        sim_rate=st.number_input('Tasa mensual pactada (%)',min_value=0.0,max_value=100.0,value=float(calcular_tasa_normal(cuotas_normal)*100),step=0.01,format='%.2f',key='sim_normal_rate') if sim_custom else None
+        sim_start=st.date_input('Inicio del calendario',value=hoy_local(),key='sim_normal_start')
+        try:
+            simulated=cotizar_normal(monto_normal,cuotas_normal,freq_normal,None if sim_rate is None else decimal_finito(sim_rate)/100,
+                permitir_cero=get_config('ALLOW_ZERO_NORMAL_RATE','false').lower()=='true')
+            creddt_ui.quote_preview(simulated,sim_start,pesos)
+        except ValueError as exc:st.error(str(exc))
+    # --------------------------
+    # ⚡ CRÉDITO EXPRESS
+    # --------------------------
+    with t2:
+        st.markdown("### ⚡ Crédito express")
+        monto_express = st.number_input(
+            "Monto del crédito express",
+            min_value=50_000,
+            step=50_000,
+            value=200_000,
+            key="monto_express"
+        )
+        frecuencia = st.selectbox(
+            "Frecuencia de pago",
+            ["Mensual", "Quincenal"],
+            key="frecuencia_express"
+        )
+        cuotas_express = 5 if frecuencia == "Mensual" else 6
+        if st.button("Calcular crédito express"):
+            cuota = calcular_cuota_express(
+                monto_express,
+                cuotas_express,
+                frecuencia
+            )
+            st.success(
+                (f"📌 Cuota {frecuencia.lower()}: **{pesos(cuota)}**\n\n"
+                f"📆 Total cuotas: **{cuotas_express}**\n\n"
+                f"💰 Total a pagar estimado: **{pesos(cuota * cuotas_express)}**\n\n"
+                f"📈 Tasa aplicada: **{calcular_tasa_express(frecuencia)*100:.2f}%**").replace("$", "\\$")
+            )
+
+    with t3:
+        st.markdown("### 🧾 Crédito interés libre")
+        monto_il_sim = st.number_input(
+            "Capital a prestar",
+            min_value=100_000,
+            step=100_000,
+            value=1_000_000,
+            key="monto_interes_libre_sim"
+        )
+        tasa_il_sim = st.number_input(
+            "Tasa de interés cada 30 días (%)",
+            min_value=0.0,
+            max_value=100.0,
+            step=0.5,
+            value=10.0,
+            key="tasa_interes_libre_sim"
+        )
+        fecha_il_sim = st.date_input("Fecha de desembolso/inicio", value=hoy_local(), key="fecha_interes_libre_sim")
+        if st.button("Calcular interés libre"):
+            interes_30 = monto_il_sim * (tasa_il_sim / 100)
+            proximo = fecha_il_sim + timedelta(days=30)
+            st.success(
+                (f"📌 Interés a pagar cada 30 días: **{pesos(interes_30)}**\n\n"
+                f"📅 Próximo pago de interés: **{proximo.isoformat()}**\n\n"
+                f"🏦 Capital vigente hasta abono/pago: **{pesos(monto_il_sim)}**").replace("$", "\\$")
+            )
+
+
+# ==========================
+
 if tab_sim:
-            # El encabezado común identifica este módulo.
-            t1, t2, t3 = st.tabs([
-                "💳 Crédito normal",
-                "⚡ Crédito express",
-                "🧾 Interés libre"
-            ])
-            # --------------------------
-            # 💳 CRÉDITO NORMAL
-            # --------------------------
-            with t1:
-                sim_cols=st.columns(3)
-                with sim_cols[0]:monto_normal=st.number_input('Monto del crédito',min_value=100000,step=100000,value=1000000,key='monto_normal')
-                with sim_cols[1]:cuotas_normal=st.selectbox('Número de cuotas',[12,15],key='cuotas_normal')
-                with sim_cols[2]:freq_normal=st.selectbox('Frecuencia',['Mensual','Quincenal'],key='sim_normal_freq')
-                sim_custom=st.toggle('Usar tasa personalizada',key='sim_normal_custom')
-                sim_rate=st.number_input('Tasa mensual pactada (%)',min_value=0.0,max_value=100.0,value=float(calcular_tasa_normal(cuotas_normal)*100),step=0.01,format='%.2f',key='sim_normal_rate') if sim_custom else None
-                sim_start=st.date_input('Inicio del calendario',value=hoy_local(),key='sim_normal_start')
-                try:
-                    simulated=cotizar_normal(monto_normal,cuotas_normal,freq_normal,None if sim_rate is None else decimal_finito(sim_rate)/100,
-                        permitir_cero=get_config('ALLOW_ZERO_NORMAL_RATE','false').lower()=='true')
-                    creddt_ui.quote_preview(simulated,sim_start,pesos)
-                except ValueError as exc:st.error(str(exc))
-            # --------------------------
-            # ⚡ CRÉDITO EXPRESS
-            # --------------------------
-            with t2:
-                st.markdown("### ⚡ Crédito express")
-                monto_express = st.number_input(
-                    "Monto del crédito express",
-                    min_value=50_000,
-                    step=50_000,
-                    value=200_000,
-                    key="monto_express"
-                )
-                frecuencia = st.selectbox(
-                    "Frecuencia de pago",
-                    ["Mensual", "Quincenal"],
-                    key="frecuencia_express"
-                )
-                cuotas_express = 5 if frecuencia == "Mensual" else 6
-                if st.button("Calcular crédito express"):
-                    cuota = calcular_cuota_express(
-                        monto_express,
-                        cuotas_express,
-                        frecuencia
-                    )
-                    st.success(
-                        (f"📌 Cuota {frecuencia.lower()}: **{pesos(cuota)}**\n\n"
-                        f"📆 Total cuotas: **{cuotas_express}**\n\n"
-                        f"💰 Total a pagar estimado: **{pesos(cuota * cuotas_express)}**\n\n"
-                        f"📈 Tasa aplicada: **{calcular_tasa_express(frecuencia)*100:.2f}%**").replace("$", "\\$")
-                    )
-
-            with t3:
-                st.markdown("### 🧾 Crédito interés libre")
-                monto_il_sim = st.number_input(
-                    "Capital a prestar",
-                    min_value=100_000,
-                    step=100_000,
-                    value=1_000_000,
-                    key="monto_interes_libre_sim"
-                )
-                tasa_il_sim = st.number_input(
-                    "Tasa de interés cada 30 días (%)",
-                    min_value=0.0,
-                    max_value=100.0,
-                    step=0.5,
-                    value=10.0,
-                    key="tasa_interes_libre_sim"
-                )
-                fecha_il_sim = st.date_input("Fecha de desembolso/inicio", value=hoy_local(), key="fecha_interes_libre_sim")
-                if st.button("Calcular interés libre"):
-                    interes_30 = monto_il_sim * (tasa_il_sim / 100)
-                    proximo = fecha_il_sim + timedelta(days=30)
-                    st.success(
-                        (f"📌 Interés a pagar cada 30 días: **{pesos(interes_30)}**\n\n"
-                        f"📅 Próximo pago de interés: **{proximo.isoformat()}**\n\n"
-                        f"🏦 Capital vigente hasta abono/pago: **{pesos(monto_il_sim)}**").replace("$", "\\$")
-                    )
-
+    render_simulador()
 
 # ==========================
 # 🔒 MI CUENTA

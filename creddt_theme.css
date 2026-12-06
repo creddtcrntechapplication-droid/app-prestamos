@@ -12,6 +12,14 @@ html body [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked)
 html body [data-testid="stSidebar"] button{background:#213c5c!important;border-color:#456280!important;color:#fff!important}
 html body [data-testid="stSidebar"] [data-baseweb="select"] span,html body [data-testid="stSidebar"] input{color:#17263b!important}
 html body [data-testid="stTextInput"] input,html body [data-testid="stNumberInput"] input,html body textarea{color:#17263b!important;background:#fff!important;font-size:15px!important;min-height:42px}
+/* Keep editable fields visible against white forms, including keyboard focus. */
+html body [data-testid="stTextInput"] [data-baseweb="input"],
+html body [data-testid="stNumberInput"] [data-baseweb="input"],
+html body [data-testid="stDateInput"] [data-baseweb="input"],
+html body [data-testid="stTextArea"] textarea{border:1px solid #aebfd3!important;border-radius:8px!important;background:#fff!important}
+html body [data-testid="stTextInput"] [data-baseweb="input"]:focus-within,
+html body [data-testid="stNumberInput"] [data-baseweb="input"]:focus-within,
+html body [data-testid="stDateInput"] [data-baseweb="input"]:focus-within{border-color:#2458c6!important;box-shadow:0 0 0 2px #2458c622!important}
 html body [data-baseweb="select"]>div{background:#fff!important;color:#17263b!important;min-height:44px;border-color:#c7d3e2!important}
 html body [data-testid="stWidgetLabel"] p{color:#34465e!important;font-weight:600!important;font-size:13px!important}
 html body [data-testid="stBaseButton-primary"],html body [data-testid="stBaseButton-primaryFormSubmit"]{background:#2458c6!important;border-color:#2458c6!important;color:white!important;min-height:44px;border-radius:9px!important;box-shadow:none!important}
